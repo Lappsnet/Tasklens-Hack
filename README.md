@@ -21,19 +21,22 @@ Four Supabase functions, each with a real read/write in code — `grep` it after
 | **Storage** (private bucket) | `app/page.tsx:90` `sb.storage.from("repairs").upload(...)` · `app/api/repairs/route.ts:86` `createSignedUrl(...)` | Photos go to the private `repairs` bucket with random names; clients only ever see 1-hour signed URLs. `image/jpeg|png|webp` only. |
 | **Realtime** (live feed) | `app/page.tsx:76` `sb.channel("repairs-feed").on("postgres_changes", {table:"repairs"})` + 5 s polling fallback | Every INSERT broadcasts instantly; the feed prepends without refresh. Publication added in migration (`alter publication supabase_realtime add table repairs`). |
 
-### Request flow
+### Request flow (full loop)
 
 ```
-browser (Next.js page)
+browser
   │ 1. magic link ──────────────► Supabase Auth ──► cookie session (ssr)
-  │ 2. photo ───────────────────► Supabase Storage (private bucket "repairs")
+  │ 2. photo ───────────────────► Supabase Storage (private "repairs")
   │ 3. POST /api/repairs ───────► OpenAI gpt-4o-mini ──► Quote JSON (Zod)
-  │                                │ validated insert
-  │                                ▼
-  │                         Supabase Database (repairs, RLS)
-  │                                │ INSERT broadcast
-  │                                ▼
-  └──◄────── signed photo URL + row ─┴──► Supabase Realtime ──► all browsers
+  │ 4. POST /api/match ─────────► Database read (pros) ──► top-3 + reasons
+  │ 5. POST /api/jobs book ─────► Database insert (jobs booked, escrow held)
+  │                                + job_events row
+  │ 6. advance ×3 ──────────────► booked→en_route→in_progress→pending_verify
+  │                                (409 on illegal jumps, events appended)
+  │ 7. verify ──────────────────► OpenAI verdict ──► pass: completed + captured
+  │                                                   review: stays pending
+  │ 8. rate ────────────────────► ratings insert + rated event
+  └──◄── signed URLs + rows ─────┴──► Realtime ──► repairs + job_events live
 ```
 
 ### Data model
@@ -50,9 +53,13 @@ repairs
   status text default 'quoted' · created_at timestamptz
 
 storage bucket: repairs (private, signed URLs only)
-realtime publication: repairs (INSERT events)
-RLS: public read (voting demo) + owner read; writes via service role only
+realtime: repairs + jobs + job_events (INSERT broadcasts)
+RLS: public read (voting demo) + owner read; writes via service role only.
+Jobs: booked→en_route→in_progress→pending_verify→completed (409 otherwise),
+escrow mock held→captured only on pass verdict. Pros: 12 seeded SV pros.
 ```
+
+Files: `supabase/migration.sql` then `supabase/migration2.sql` — run both in the SQL editor.
 
 File: `supabase/migration.sql` — paste it into the Supabase SQL editor and all of the above exists in one click.
 
